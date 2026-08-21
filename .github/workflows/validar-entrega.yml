@@ -1,0 +1,113 @@
+name: Validar entrega
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  validar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Listar arquivos alterados
+        id: diff
+        run: |
+          git fetch origin ${{ github.base_ref }} --depth=1
+          ARQUIVOS=$(git diff --name-only origin/${{ github.base_ref }}...HEAD)
+          echo "$ARQUIVOS"
+          echo "arquivos<<EOF" >> $GITHUB_OUTPUT
+          echo "$ARQUIVOS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Bloquear segredos e credenciais
+        run: |
+          PADRAO='(\.pem$|\.key$|\.ppk$|\.p12$|\.pfx$|(^|/)id_rsa|(^|/)\.env$|terraform\.tfstate|(^|/)credentials$|\.ovpn$|service-account.*\.json$|(^|/)\.aws/)'
+          ACHADOS=$(echo "${{ steps.diff.outputs.arquivos }}" | grep -E "$PADRAO" || true)
+          if [ -n "$ACHADOS" ]; then
+            echo "::error::Segredo ou credencial no pull request:"
+            echo "$ACHADOS"
+            echo "bloqueado=$ACHADOS" >> $GITHUB_ENV
+            exit 1
+          fi
+          echo "Nenhum segredo encontrado."
+
+      - name: Comentar quando houver segredo
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: [
+                '## 🔴 Pull request bloqueado — credencial versionada',
+                '',
+                'Foi encontrado arquivo de chave, credencial ou estado de',
+                'infraestrutura neste PR. Este repositório é **público**.',
+                '',
+                '**Remover o arquivo em um commit novo não resolve.** O histórico do',
+                'Git preserva o conteúdo, e o histórico de um repositório público é',
+                'visível por completo.',
+                '',
+                'O que fazer, nesta ordem:',
+                '',
+                '1. **Rotacione a credencial agora** — trate-a como comprometida.',
+                '2. Reescreva o histórico do branch (`git rebase -i`, ou refaça o',
+                '   branch a partir do `main`).',
+                '3. Acrescente o arquivo ao `.gitignore`.',
+                '',
+                'O passo 1 é o que importa. Os outros dois só limpam o repositório.'
+              ].join('\n')
+            })
+
+      - name: Bloquear arquivo grande
+        run: |
+          GRANDES=""
+          for f in ${{ steps.diff.outputs.arquivos }}; do
+            [ -f "$f" ] || continue
+            T=$(wc -c < "$f")
+            if [ "$T" -gt 26214400 ]; then
+              GRANDES="$GRANDES\n$f ($((T/1048576)) MB)"
+            fi
+          done
+          if [ -n "$GRANDES" ]; then
+            echo "::error::Arquivo acima de 25 MB:"
+            echo -e "$GRANDES"
+            echo "Capture menos tempo, ou aplique filtro antes de salvar o .pcap."
+            exit 1
+          fi
+
+      - name: Exigir RESPOSTAS.md
+        run: |
+          PASTAS=$(echo "${{ steps.diff.outputs.arquivos }}" \
+            | grep -oE '^exercicios/aula[0-9]{2}' | sort -u || true)
+          [ -z "$PASTAS" ] && { echo "Nenhuma pasta de exercicio alterada."; exit 0; }
+          FALTA=""
+          for p in $PASTAS; do
+            [ -f "$p/RESPOSTAS.md" ] || FALTA="$FALTA $p"
+          done
+          if [ -n "$FALTA" ]; then
+            echo "::error::Falta RESPOSTAS.md em:$FALTA"
+            exit 1
+          fi
+          echo "RESPOSTAS.md presente em: $PASTAS"
+
+      - name: Conferir titulo do PR
+        run: |
+          T="${{ github.event.pull_request.title }}"
+          if echo "$T" | grep -qE '^\[Aula [0-9]{2}\] .+'; then
+            echo "Titulo de lista: ok"
+          elif echo "$T" | grep -qE '^\[Projeto M[1-7]\] .+'; then
+            echo "Titulo de marco: ok"
+          else
+            echo "::warning::Titulo fora do padrao: '$T'"
+            echo "::warning::Use [Aula NN] Nome Completo ou [Projeto MN] Nome da Equipe"
+          fi
